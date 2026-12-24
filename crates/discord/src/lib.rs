@@ -1,14 +1,19 @@
 //! Discord API client. Knows nothing about Tauri or the UI.
 
+mod gateway;
+
 use std::time::Duration;
 
 use reqwest::{
     StatusCode,
     header::{AUTHORIZATION, HeaderValue},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub use gateway::Event;
 
 const API: &str = "https://discord.com/api/v10";
+const GATEWAY: &str = "wss://gateway.discord.gg";
 // Discord requires this format for bots.
 const USER_AGENT: &str = concat!(
     "DiscordBot (",
@@ -22,12 +27,18 @@ const USER_AGENT: &str = concat!(
 pub enum Error {
     #[error("Discord rejected this token. Copy it again from the Developer Portal.")]
     InvalidToken,
+    #[error("Discord refused this request. The bot may not have access.")]
+    Forbidden,
     #[error("Too many attempts. Wait a minute and try again.")]
     RateLimited,
     #[error("Discord returned an error ({0}). Try again later.")]
     Status(StatusCode),
     #[error("Could not reach Discord. Check your connection and try again.")]
     Network(#[from] reqwest::Error),
+    #[error("Discord closed the connection for good (code {0}).")]
+    Closed(u16),
+    #[error("This bot is in too many servers. AstroCord does not support sharding yet.")]
+    ShardingRequired,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -35,11 +46,56 @@ pub struct User {
     pub id: String,
     pub username: String,
     pub global_name: Option<String>,
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Channel {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: u8,
+    // Missing on channels inside a server that has just been loaded.
+    pub guild_id: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub position: i32,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Guild {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Attachment {
+    pub filename: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Embed {
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Message {
+    pub id: String,
+    pub channel_id: String,
+    pub author: User,
+    pub content: String,
+    pub timestamp: String,
+    pub edited_timestamp: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub embeds: Vec<Embed>,
 }
 
 pub struct Client {
     http: reqwest::Client,
     api: String,
+    gateway: String,
 }
 
 impl Client {
@@ -55,11 +111,43 @@ impl Client {
         Ok(Self {
             http,
             api: api.into(),
+            gateway: GATEWAY.into(),
         })
     }
 
     /// Returns the bot account that `token` belongs to.
     pub async fn current_bot(&self, token: &str) -> Result<User, Error> {
+        self.get(token, "/users/@me", &[]).await
+    }
+
+    /// Returns up to 50 messages, newest first, older than `before` when given.
+    pub async fn messages(
+        &self,
+        token: &str,
+        channel_id: u64,
+        before: Option<u64>,
+    ) -> Result<Vec<Message>, Error> {
+        let before = before.map(|id| ("before", id.to_string()));
+        self.get(
+            token,
+            &format!("/channels/{channel_id}/messages"),
+            before.as_slice(),
+        )
+        .await
+    }
+
+    /// Passes live events to `on_event` and reconnects when needed.
+    /// Returns only when reconnecting cannot help.
+    pub async fn listen(&self, token: &str, on_event: impl FnMut(Event)) -> Error {
+        gateway::listen(&self.gateway, token.trim(), on_event).await
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, Error> {
         let mut auth = HeaderValue::try_from(format!("Bot {}", token.trim()))
             .map_err(|_| Error::InvalidToken)?;
         // Keeps the token out of debug output.
@@ -67,13 +155,15 @@ impl Client {
 
         let response = self
             .http
-            .get(format!("{}/users/@me", self.api))
+            .get(format!("{}{path}", self.api))
+            .query(query)
             .header(AUTHORIZATION, auth)
             .send()
             .await?;
         match response.status() {
             StatusCode::OK => Ok(response.json().await?),
             StatusCode::UNAUTHORIZED => Err(Error::InvalidToken),
+            StatusCode::FORBIDDEN => Err(Error::Forbidden),
             StatusCode::TOO_MANY_REQUESTS => Err(Error::RateLimited),
             status => Err(Error::Status(status)),
         }

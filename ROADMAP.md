@@ -10,16 +10,17 @@ Each milestone ends with something you can use. The order can change, and there 
 
 ## 1. Read along as a bot
 
-- [ ] Gateway connection with heartbeat, resume and reconnect
-- [ ] Server and channel lists
-- [ ] Message history and live messages
-- [ ] Token stored in the system keychain
+- [x] Gateway connection with heartbeat, resume and reconnect
+- [x] Server and channel lists
+- [x] Message history and live messages
+- [x] Token stored in the system keychain
 
 ## 2. User accounts
 
 Discord does not allow third-party clients for user accounts, and using one can get an account banned. The app will say so before anyone signs in.
 
 - [ ] Sign in with a user account
+- [ ] Stealth mode: an optional setting that sends the user agent and client properties of the official client. It cannot promise that Discord will not notice
 - [ ] Friends, unread state and notification settings
 
 ## 3. Take part
@@ -33,6 +34,7 @@ Discord does not allow third-party clients for user accounts, and using one can 
 ## 4. Daily use
 
 - [ ] Member list and roles
+- [ ] Hide channels the account cannot read
 - [ ] Search in loaded messages, and a quick switcher
 - [ ] Desktop notifications
 - [ ] Several accounts side by side

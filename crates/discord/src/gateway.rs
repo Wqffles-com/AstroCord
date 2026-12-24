@@ -1,0 +1,452 @@
+//! Live connection to Discord: https://docs.discord.com/developers/events/gateway
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::{Instant, interval_at, sleep, timeout};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message as Frame, protocol::CloseFrame},
+};
+
+use crate::{Channel, Error, Guild, Message, User};
+
+const GUILDS: u32 = 1;
+const GUILD_MESSAGES: u32 = 1 << 9;
+const MESSAGE_CONTENT: u32 = 1 << 15;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Event {
+    /// A new session. Everything known before it is outdated.
+    Ready {
+        user: User,
+    },
+    /// The previous session continues without gaps.
+    Resumed,
+    Reconnecting,
+    /// The bot may not read message text until its owner allows it.
+    MessageContentDisabled,
+    GuildSaved {
+        guild: Guild,
+        channels: Option<Vec<Channel>>,
+    },
+    GuildRemoved {
+        id: String,
+    },
+    ChannelSaved {
+        channel: Channel,
+    },
+    ChannelRemoved {
+        channel: Channel,
+    },
+    MessageCreated {
+        message: Message,
+    },
+    MessageUpdated {
+        message: Message,
+    },
+    MessagesRemoved {
+        channel_id: String,
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+struct Payload {
+    op: u8,
+    #[serde(default)]
+    d: Value,
+    s: Option<u64>,
+    t: Option<String>,
+}
+
+struct Session {
+    id: String,
+    url: String,
+    sequence: u64,
+}
+
+enum End {
+    /// The connection dropped. The session may still be resumed.
+    Dropped,
+    Fatal(Error),
+}
+
+pub(crate) async fn listen(url: &str, token: &str, mut on_event: impl FnMut(Event)) -> Error {
+    let mut session = None;
+    let mut intents = GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let started = Instant::now();
+        match connect(url, token, intents, &mut session, &mut on_event).await {
+            End::Fatal(Error::Closed(4014)) if intents & MESSAGE_CONTENT != 0 => {
+                intents &= !MESSAGE_CONTENT;
+                on_event(Event::MessageContentDisabled);
+            }
+            End::Fatal(error) => return error,
+            End::Dropped => {}
+        }
+        on_event(Event::Reconnecting);
+        // Discord allows 1000 new sessions a day, so a flapping connection must slow down.
+        if started.elapsed() > Duration::from_secs(60) {
+            delay = Duration::from_secs(1);
+        }
+        sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(120));
+    }
+}
+
+/// Runs one connection until it ends.
+async fn connect(
+    default_url: &str,
+    token: &str,
+    intents: u32,
+    session: &mut Option<Session>,
+    on_event: &mut impl FnMut(Event),
+) -> End {
+    let base = session.as_ref().map_or(default_url, |s| s.url.as_str());
+    let url = format!("{}/?v=10&encoding=json", base.trim_end_matches('/'));
+    let Ok(Ok((mut socket, _))) = timeout(CONNECT_TIMEOUT, connect_async(url)).await else {
+        // The host for resuming may be gone, so use the general one next time.
+        if let Some(session) = session {
+            session.url = default_url.into();
+        }
+        return End::Dropped;
+    };
+    let hello = match timeout(CONNECT_TIMEOUT, socket.next()).await {
+        Ok(Some(Ok(Frame::Text(text)))) => serde_json::from_str::<Payload>(&text).ok(),
+        _ => None,
+    };
+    let Some(period) = hello
+        .filter(|hello| hello.op == 10)
+        .and_then(|hello| hello.d["heartbeat_interval"].as_u64())
+        .filter(|period| *period > 0)
+        .map(Duration::from_millis)
+    else {
+        return End::Dropped;
+    };
+
+    let login = match session {
+        Some(s) => json!({"op": 6, "d": {
+            "token": token, "session_id": s.id, "seq": s.sequence
+        }}),
+        None => json!({"op": 2, "d": {
+            "token": token,
+            "intents": intents,
+            "properties": {
+                "os": std::env::consts::OS, "browser": "AstroCord", "device": "AstroCord"
+            }
+        }}),
+    };
+    if socket.send(Frame::text(login.to_string())).await.is_err() {
+        return End::Dropped;
+    }
+
+    let mut heartbeat = interval_at(Instant::now() + period.mul_f64(jitter()), period);
+    let mut acknowledged = true;
+    loop {
+        let frame = tokio::select! {
+            _ = heartbeat.tick() => {
+                if !acknowledged {
+                    return End::Dropped;
+                }
+                acknowledged = false;
+                None
+            }
+            frame = socket.next() => match frame {
+                Some(Ok(frame)) => Some(frame),
+                _ => return End::Dropped,
+            },
+        };
+        let payload = match frame {
+            None => None,
+            Some(Frame::Text(text)) => match serde_json::from_str::<Payload>(&text) {
+                Ok(payload) => Some(payload),
+                Err(_) => continue,
+            },
+            Some(Frame::Close(frame)) => return closed(frame, session),
+            Some(_) => continue,
+        };
+        match payload.as_ref().map(|payload| payload.op) {
+            // Our own timer, or Discord asking for a heartbeat right now.
+            None | Some(1) => {
+                let sequence = session.as_ref().map(|s| s.sequence);
+                let beat = json!({"op": 1, "d": sequence}).to_string();
+                if socket.send(Frame::text(beat)).await.is_err() {
+                    return End::Dropped;
+                }
+            }
+            Some(0) => dispatch(payload.unwrap(), session, on_event),
+            Some(7) => return End::Dropped,
+            Some(9) => {
+                if payload.unwrap().d != true {
+                    *session = None;
+                }
+                return End::Dropped;
+            }
+            Some(11) => acknowledged = true,
+            Some(_) => {}
+        }
+    }
+}
+
+fn closed(frame: Option<CloseFrame>, session: &mut Option<Session>) -> End {
+    match frame.map_or(1006, |frame| frame.code.into()) {
+        4004 => End::Fatal(Error::InvalidToken),
+        4011 => End::Fatal(Error::ShardingRequired),
+        code @ (4010 | 4012..=4014) => End::Fatal(Error::Closed(code)),
+        1000 | 1001 | 4007 | 4009 => {
+            *session = None;
+            End::Dropped
+        }
+        _ => End::Dropped,
+    }
+}
+
+fn dispatch(payload: Payload, session: &mut Option<Session>, on_event: &mut impl FnMut(Event)) {
+    let Payload { d, s, t, .. } = payload;
+    let name = t.unwrap_or_default();
+    if name == "READY" {
+        *session = session_from(&d);
+    }
+    if let (Some(session), Some(sequence)) = (session.as_mut(), s) {
+        session.sequence = sequence;
+    }
+    // An event we cannot read must not take down the connection.
+    if let Ok(Some(event)) = parse(&name, d) {
+        on_event(event);
+    }
+}
+
+fn session_from(ready: &Value) -> Option<Session> {
+    Some(Session {
+        id: ready["session_id"].as_str()?.into(),
+        url: ready["resume_gateway_url"].as_str()?.into(),
+        sequence: 0,
+    })
+}
+
+fn parse(name: &str, mut d: Value) -> serde_json::Result<Option<Event>> {
+    use serde_json::from_value;
+    Ok(Some(match name {
+        "READY" => Event::Ready {
+            user: from_value(d["user"].take())?,
+        },
+        "RESUMED" => Event::Resumed,
+        // An outage, not a removal: keep showing the server.
+        "GUILD_CREATE" | "GUILD_DELETE" if d["unavailable"] == true => return Ok(None),
+        "GUILD_CREATE" => Event::GuildSaved {
+            channels: Some(from_value(d["channels"].take())?),
+            guild: from_value(d)?,
+        },
+        "GUILD_UPDATE" => Event::GuildSaved {
+            channels: None,
+            guild: from_value(d)?,
+        },
+        "GUILD_DELETE" => Event::GuildRemoved {
+            id: from_value(d["id"].take())?,
+        },
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => Event::ChannelSaved {
+            channel: from_value(d)?,
+        },
+        "CHANNEL_DELETE" => Event::ChannelRemoved {
+            channel: from_value(d)?,
+        },
+        "MESSAGE_CREATE" => Event::MessageCreated {
+            message: from_value(d)?,
+        },
+        "MESSAGE_UPDATE" => Event::MessageUpdated {
+            message: from_value(d)?,
+        },
+        "MESSAGE_DELETE" => Event::MessagesRemoved {
+            channel_id: from_value(d["channel_id"].take())?,
+            ids: vec![from_value(d["id"].take())?],
+        },
+        "MESSAGE_DELETE_BULK" => Event::MessagesRemoved {
+            channel_id: from_value(d["channel_id"].take())?,
+            ids: from_value(d["ids"].take())?,
+        },
+        _ => return Ok(None),
+    }))
+}
+
+/// Spreads the first heartbeat of many clients, so it need not be truly random.
+fn jitter() -> f64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    f64::from(now.map_or(0, |now| now.subsec_nanos())) / 1e9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, future::Future};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{WebSocketStream, accept_async};
+
+    type Socket = WebSocketStream<TcpStream>;
+
+    async fn send(socket: &mut Socket, value: Value) {
+        socket.send(Frame::text(value.to_string())).await.unwrap();
+    }
+
+    async fn receive(socket: &mut Socket) -> Value {
+        let frame = socket.next().await.unwrap().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    /// Accepts a connection and returns it with the client's first payload.
+    async fn accept(listener: &TcpListener, heartbeat: u64) -> (Socket, Value) {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        send(
+            &mut socket,
+            json!({"op": 10, "d": {"heartbeat_interval": heartbeat}}),
+        )
+        .await;
+        let login = receive(&mut socket).await;
+        (socket, login)
+    }
+
+    async fn close(mut socket: Socket, code: u16) {
+        let reason = "".into();
+        let code = code.into();
+        socket
+            .close(Some(CloseFrame { code, reason }))
+            .await
+            .unwrap();
+    }
+
+    fn ready(url: &str) -> Value {
+        json!({"op": 0, "s": 1, "t": "READY", "d": {
+            "session_id": "s1", "resume_gateway_url": url,
+            "user": {"id": "1", "username": "nova"}
+        }})
+    }
+
+    fn names(events: &RefCell<Vec<Event>>) -> Vec<String> {
+        let name = |event| {
+            serde_json::to_value(event).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .into()
+        };
+        events.borrow().iter().map(name).collect()
+    }
+
+    /// Runs the client against `server` until the client gives up.
+    async fn run<F: Future<Output = ()>>(
+        server: impl FnOnce(TcpListener, String) -> F,
+    ) -> (Error, RefCell<Vec<Event>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let events = RefCell::new(Vec::new());
+        let client = listen(&url, "abc", |event| events.borrow_mut().push(event));
+        let both = async { tokio::join!(client, server(listener, url.clone())) };
+        let (error, ()) = timeout(Duration::from_secs(20), both).await.unwrap();
+        (error, events)
+    }
+
+    #[tokio::test]
+    async fn resumes_after_a_drop_and_starts_over_when_the_session_is_gone() {
+        let (error, events) = run(|listener, url| async move {
+            let (mut socket, login) = accept(&listener, 60_000).await;
+            assert_eq!(login["op"], 2);
+            assert_eq!(login["d"]["token"], "abc");
+            send(&mut socket, ready(&url)).await;
+            send(
+                &mut socket,
+                json!({"op": 0, "s": 2, "t": "GUILD_CREATE", "d": {
+                    "id": "9", "name": "Lab", "icon": null,
+                    "channels": [{"id": "5", "type": 0, "name": "general", "position": 0}]
+                }}),
+            )
+            .await;
+            send(&mut socket, json!({"op": 1})).await;
+            assert_eq!(receive(&mut socket).await, json!({"op": 1, "d": 2}));
+            drop(socket);
+
+            let (mut socket, login) = accept(&listener, 60_000).await;
+            assert_eq!(
+                login,
+                json!({"op": 6, "d": {"token": "abc", "session_id": "s1", "seq": 2}})
+            );
+            send(
+                &mut socket,
+                json!({"op": 0, "s": 3, "t": "RESUMED", "d": {}}),
+            )
+            .await;
+            send(&mut socket, json!({"op": 9, "d": false})).await;
+
+            let (socket, login) = accept(&listener, 60_000).await;
+            assert_eq!(login["op"], 2);
+            close(socket, 4004).await;
+        })
+        .await;
+        assert!(matches!(error, Error::InvalidToken));
+        assert_eq!(
+            names(&events),
+            [
+                "ready",
+                "guildSaved",
+                "reconnecting",
+                "resumed",
+                "reconnecting"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resumes_elsewhere_when_the_resume_host_is_gone() {
+        run(|listener, _| async move {
+            let (mut socket, _) = accept(&listener, 60_000).await;
+            send(&mut socket, ready("ws://127.0.0.1:1")).await;
+            drop(socket);
+            let (socket, login) = accept(&listener, 60_000).await;
+            assert_eq!(login["op"], 6);
+            close(socket, 4004).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconnects_when_heartbeats_go_unanswered() {
+        run(|listener, _| async move {
+            let (mut socket, _) = accept(&listener, 100).await;
+            assert_eq!(receive(&mut socket).await["op"], 1);
+            // Never acknowledged, so the client has to come back by itself.
+            let (socket, _) = accept(&listener, 60_000).await;
+            close(socket, 4004).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn continues_without_message_text_when_that_is_not_allowed() {
+        let (error, events) = run(|listener, _| async move {
+            let (socket, login) = accept(&listener, 60_000).await;
+            let intents = login["d"]["intents"].as_u64().unwrap();
+            assert_ne!(intents & u64::from(MESSAGE_CONTENT), 0);
+            close(socket, 4014).await;
+            let (socket, login) = accept(&listener, 60_000).await;
+            let intents = login["d"]["intents"].as_u64().unwrap();
+            assert_eq!(intents & u64::from(MESSAGE_CONTENT), 0);
+            close(socket, 4014).await;
+        })
+        .await;
+        assert!(matches!(error, Error::Closed(4014)));
+        assert_eq!(names(&events)[0], "messageContentDisabled");
+    }
+
+    #[test]
+    fn an_outage_does_not_remove_a_server() {
+        let outage = json!({"id": "9", "unavailable": true});
+        assert!(parse("GUILD_DELETE", outage).unwrap().is_none());
+        let removed = parse("GUILD_DELETE", json!({"id": "9"})).unwrap();
+        assert!(matches!(removed, Some(Event::GuildRemoved { .. })));
+    }
+}
