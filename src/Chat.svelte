@@ -76,7 +76,7 @@
     {#if discord.contentDisabled}
       <p class="notice">
         Discord hides message text from this bot. Turn on Message Content Intent on the Bot page in the Developer
-        Portal, then reconnect.
+        Portal, then restart AstroCord.
       </p>
     {/if}
     {#if discord.channel}

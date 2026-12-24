@@ -27,7 +27,7 @@ const USER_AGENT: &str = concat!(
 pub enum Error {
     #[error("Discord rejected this token. Copy it again from the Developer Portal.")]
     InvalidToken,
-    #[error("This bot is not allowed to read this channel.")]
+    #[error("Discord refused this request. The bot may not have access.")]
     Forbidden,
     #[error("Too many attempts. Wait a minute and try again.")]
     RateLimited,

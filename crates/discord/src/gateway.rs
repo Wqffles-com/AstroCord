@@ -111,6 +111,10 @@ async fn connect(
     let base = session.as_ref().map_or(default_url, |s| s.url.as_str());
     let url = format!("{}/?v=10&encoding=json", base.trim_end_matches('/'));
     let Ok(Ok((mut socket, _))) = timeout(CONNECT_TIMEOUT, connect_async(url)).await else {
+        // The host for resuming may be gone, so use the general one next time.
+        if let Some(session) = session {
+            session.url = default_url.into();
+        }
         return End::Dropped;
     };
     let hello = match timeout(CONNECT_TIMEOUT, socket.next()).await {
@@ -394,6 +398,19 @@ mod tests {
                 "reconnecting"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn resumes_elsewhere_when_the_resume_host_is_gone() {
+        run(|listener, _| async move {
+            let (mut socket, _) = accept(&listener, 60_000).await;
+            send(&mut socket, ready("ws://127.0.0.1:1")).await;
+            drop(socket);
+            let (socket, login) = accept(&listener, 60_000).await;
+            assert_eq!(login["op"], 6);
+            close(socket, 4004).await;
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -16,7 +16,8 @@
   $effect.pre(() => {
     // Runs again for every change in the list.
     discord.messages.length;
-    if (!atBottom) return;
+    // Trimming during a load would leave a gap before the older page.
+    if (!atBottom || discord.loading) return;
     if (discord.messages.length > MAX_LIVE) {
       discord.messages.splice(0, discord.messages.length - MAX_LIVE);
       discord.hasOlder = true;
@@ -53,6 +54,12 @@
 <header><h1>{discord.channel?.name}</h1></header>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users must be able to scroll) -->
 <section aria-label="Messages" tabindex="0" bind:this={list} {onscroll}>
+  {#if discord.error}
+    <div class="problem" role="alert">
+      <p>{discord.error}</p>
+      <button onclick={() => discord.channel && open(discord.channel)}>Try again</button>
+    </div>
+  {/if}
   {#if discord.hasOlder}
     <button aria-disabled={discord.loading} onclick={older}>
       {discord.loading ? "Loading" : "Load older messages"}
@@ -91,12 +98,7 @@
       </li>
     {/each}
   </ol>
-  {#if discord.error}
-    <div class="problem" role="alert">
-      <p>{discord.error}</p>
-      <button onclick={() => discord.channel && open(discord.channel)}>Try again</button>
-    </div>
-  {:else if !discord.messages.length}
+  {#if !discord.error && !discord.messages.length}
     <p class="meta" role="status">{discord.loading ? "Loading messages" : "No messages here yet"}</p>
   {/if}
 </section>
@@ -207,10 +209,24 @@
     cursor: pointer;
   }
 
+  /* Stays in view wherever the list is scrolled. */
   .problem {
-    display: grid;
-    gap: 12px;
-    justify-items: start;
+    position: sticky;
+    z-index: 1;
+    top: 0;
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 20px;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--well);
     color: var(--error);
+  }
+
+  .problem button {
+    flex: none;
+    margin: 0;
   }
 </style>
