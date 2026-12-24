@@ -22,12 +22,15 @@
 
   circle {
     fill: var(--star);
+    /* Small sizes set --bold to stay visible. */
+    stroke: var(--star);
+    stroke-width: var(--bold, 0);
   }
 
   path {
     fill: none;
     stroke: var(--muted);
-    stroke-width: 1;
+    stroke-width: var(--bold, 1);
     stroke-dasharray: 1;
     stroke-dashoffset: 1;
     opacity: 0;

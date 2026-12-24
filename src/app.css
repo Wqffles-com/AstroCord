@@ -4,6 +4,8 @@
   color-scheme: dark;
   --ground: #1e2023;
   --well: #16171a;
+  --raised: #2c2e33;
+  --line: rgb(236 235 230 / 0.08);
   --control-line: #74777f;
   --text: #ecebe6;
   --muted: #a5a8af;
@@ -29,6 +31,7 @@ body {
 button,
 input {
   font: inherit;
+  color: inherit;
 }
 
 :focus-visible {
