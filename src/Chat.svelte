@@ -7,7 +7,9 @@
     disconnect,
     discord,
     displayName,
+    isForum,
     isReadable,
+    isThread,
     open,
     openFriends,
     unread,
@@ -36,11 +38,18 @@
       (a, b) => a.position - b.position || a.id.length - b.id.length || (a.id < b.id ? -1 : 1),
     );
     const inside = (parent: Channel | null) =>
-      channels.filter((c) => isReadable(c) && c.parent_id === (parent?.id ?? null));
+      channels.filter((c) => (isForum(c) || (isReadable(c) && !isThread(c))) && c.parent_id === (parent?.id ?? null));
     return [null, ...channels.filter(({ type }) => type === CATEGORY)]
       .map((category) => ({ category, channels: inside(category) }))
       .filter(({ channels }) => channels.length);
   }
+
+  /** Active threads, newest first. */
+  const threadsIn = (channel: Channel) =>
+    channelsOf(channel.guild_id)
+      .filter((c) => c.parent_id === channel.id && isThread(c))
+      .filter((c) => !c.thread_metadata?.archived || c.id === discord.channel?.id)
+      .sort((a, b) => b.id.length - a.id.length || (a.id < b.id ? 1 : -1));
 </script>
 
 {#snippet badge(state: { unread: boolean; mentions: number })}
@@ -113,7 +122,15 @@
           <div class="channels">
             {#each groups(guild.id) as { category, channels } (category?.id)}
               {#if category}<h2>{category.name}</h2>{/if}
-              {#each channels as channel (channel.id)}{@render channelRow(channel)}{/each}
+              {#each channels as channel (channel.id)}
+                {#if isForum(channel)}<h3>{channel.name}</h3>{:else}{@render channelRow(channel)}{/if}
+                {const threads = $derived(threadsIn(channel))}
+                {#if threads.length}
+                  <div class="threads" role="group" aria-label="Threads in {channel.name}">
+                    {#each threads as thread (thread.id)}{@render channelRow(thread)}{/each}
+                  </div>
+                {/if}
+              {/each}
             {:else}
               <p>No text channels</p>
             {/each}
@@ -145,7 +162,7 @@
     {:else if discord.showFriends}
       <Friends />
     {:else}
-      <p class="empty">Pick a channel to read along</p>
+      <p class="empty">Pick a channel to start</p>
     {/if}
   </main>
 </div>
@@ -271,6 +288,25 @@
     display: grid;
     gap: 4px;
     padding: 0 0 12px 36px;
+  }
+
+  .threads {
+    display: grid;
+    gap: 4px;
+    margin-left: 12px;
+    padding-left: 4px;
+    border-left: 1px solid var(--line);
+  }
+
+  h3 {
+    margin: 0;
+    padding: 4px 8px;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 16px;
+    font-weight: 400;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   h2 {

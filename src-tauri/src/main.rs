@@ -3,13 +3,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use astrocord_discord::{Account, Client, Event, Message, Settings, SettingsChange};
+use astrocord_discord::{
+    Account, Channel as DiscordChannel, Client, Event, File, Message, Settings, SettingsChange,
+};
 use keyring::Entry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{
     State,
     async_runtime::{JoinHandle, spawn, spawn_blocking},
-    ipc::Channel,
+    ipc::{Channel, InvokeBody, Request},
 };
 
 #[derive(Default)]
@@ -138,6 +140,113 @@ async fn messages(
         .map_err(text)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Outgoing {
+    channel_id: String,
+    content: String,
+    reply_to: Option<String>,
+    files: Vec<OutgoingFile>,
+}
+
+#[derive(Deserialize)]
+struct OutgoingFile {
+    name: String,
+    size: usize,
+}
+
+/// Splits what the UI sends: the length of the JSON in 4 bytes, the JSON, then the files.
+/// File contents as JSON would be slow and take several times the memory.
+fn unpack(body: &[u8]) -> Option<(Outgoing, Vec<File>)> {
+    let (length, rest) = body.split_first_chunk()?;
+    let (head, mut rest) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
+    let mut message: Outgoing = serde_json::from_slice(head).ok()?;
+    let mut files = Vec::new();
+    for OutgoingFile { name, size } in message.files.drain(..) {
+        let (data, others) = rest.split_at_checked(size)?;
+        files.push(File {
+            name,
+            data: data.into(),
+        });
+        rest = others;
+    }
+    Some((message, files))
+}
+
+#[tauri::command]
+async fn send_message(app: State<'_, App>, request: Request<'_>) -> Result<Message, String> {
+    let unpacked = match request.body() {
+        InvokeBody::Raw(body) => unpack(body),
+        // Tauri falls back to JSON where its own protocol is not available.
+        InvokeBody::Json(body) => serde_json::from_value::<Vec<u8>>(body.clone())
+            .ok()
+            .and_then(|body| unpack(&body)),
+    };
+    let (message, files) = unpacked.ok_or("AstroCord could not read this message.")?;
+    let reply_to = message.reply_to.map(id).transpose()?;
+    app.client()?
+        .send_message(id(message.channel_id)?, &message.content, reply_to, &files)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn edit_message(
+    app: State<'_, App>,
+    channel_id: String,
+    message_id: String,
+    content: String,
+) -> Result<Message, String> {
+    app.client()?
+        .edit_message(id(channel_id)?, id(message_id)?, &content)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn delete_message(
+    app: State<'_, App>,
+    channel_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    app.client()?
+        .delete_message(id(channel_id)?, id(message_id)?)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn react(
+    app: State<'_, App>,
+    channel_id: String,
+    message_id: String,
+    emoji: String,
+    add: bool,
+) -> Result<(), String> {
+    app.client()?
+        .react(id(channel_id)?, id(message_id)?, &emoji, add)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn open_conversation(app: State<'_, App>, user_id: String) -> Result<DiscordChannel, String> {
+    app.client()?
+        .open_conversation(id(user_id)?)
+        .await
+        .map_err(text)
+}
+
+/// Opens a link from a message in the default browser.
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    // Anyone can post a link, so never start another kind of program with it.
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("AstroCord only opens web links.".into());
+    }
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(text)
+}
+
 #[tauri::command]
 async fn mark_read(
     app: State<'_, App>,
@@ -179,10 +288,36 @@ fn main() {
             connect_saved,
             disconnect,
             messages,
+            send_message,
+            edit_message,
+            delete_message,
+            react,
+            open_conversation,
+            open_link,
             mark_read,
             watch_guild,
             change_settings
         ])
         .run(tauri::generate_context!())
         .expect("could not start AstroCord");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpacks_a_message_with_files() {
+        let head = br#"{"channelId":"7","content":"hi","replyTo":null,"files":[{"name":"a","size":2},{"name":"b","size":1}]}"#;
+        let mut body = (head.len() as u32).to_le_bytes().to_vec();
+        body.extend(head);
+        body.extend(b"xyz");
+        let (message, files) = unpack(&body).unwrap();
+        assert_eq!(message.content, "hi");
+        assert_eq!(files[0].data, b"xy");
+        assert_eq!(files[1].data, b"z");
+        // A file that was cut off must not be sent.
+        assert!(unpack(&body[..body.len() - 1]).is_none());
+        assert!(unpack(b"").is_none());
+    }
 }

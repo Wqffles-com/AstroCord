@@ -1,8 +1,21 @@
 <script lang="ts">
   import { tick } from "svelte";
   import Avatar from "./Avatar.svelte";
-  import { channelName, discord, displayName, loadOlder, markRead, open, type Message } from "./discord.svelte";
+  import Composer from "./Composer.svelte";
+  import {
+    channelName,
+    deleteMessage,
+    discord,
+    displayName,
+    loadOlder,
+    markRead,
+    open,
+    REPLY,
+    type Message,
+  } from "./discord.svelte";
+  import MessageBody from "./MessageBody.svelte";
   import NotificationMenu from "./NotificationMenu.svelte";
+  import ReactionPicker from "./ReactionPicker.svelte";
 
   const GROUP_MS = 7 * 60 * 1000;
   // Keeps a busy channel from filling up memory. Older messages can be loaded again.
@@ -13,6 +26,30 @@
 
   let list = $state<HTMLElement>();
   let atBottom = $state(true);
+  let height = $state(0);
+  let contentHeight = $state(0);
+  let replyTo = $state<Message>();
+  let editing = $state<Message>();
+  let deleting = $state<string>();
+  let failed = $state("");
+  let picker = $state<ReactionPicker>();
+
+  $effect(() => {
+    // The composer grew, or a message changed size.
+    height;
+    contentHeight;
+    if (atBottom && !discord.loading) list?.scrollTo(0, list.scrollHeight);
+  });
+
+  async function remove(message: Message) {
+    failed = "";
+    try {
+      await deleteMessage(message);
+    } catch (reason) {
+      failed = String(reason);
+    }
+    deleting = undefined;
+  }
 
   $effect.pre(() => {
     // Runs again for every change in the list.
@@ -58,6 +95,7 @@
 
   function continues(message: Message, previous?: Message) {
     return (
+      message.type !== REPLY &&
       previous?.author.id === message.author.id &&
       Date.parse(message.timestamp) - Date.parse(previous.timestamp) < GROUP_MS
     );
@@ -75,7 +113,7 @@
   {#if discord.channel && !discord.user?.bot}<NotificationMenu channel={discord.channel} />{/if}
 </header>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users must be able to scroll) -->
-<section aria-label="Messages" tabindex="0" bind:this={list} {onscroll}>
+<section aria-label="Messages" tabindex="0" bind:this={list} bind:clientHeight={height} {onscroll}>
   {#if discord.error}
     <div class="problem" role="alert">
       <p>{discord.error}</p>
@@ -87,7 +125,7 @@
       {discord.loading ? "Loading" : "Load older messages"}
     </button>
   {/if}
-  <ol>
+  <ol bind:offsetHeight={contentHeight}>
     {#each discord.messages as message, index (message.id)}
       {const grouped = $derived(continues(message, discord.messages[index - 1]))}
       {const author = $derived(message.author)}
@@ -102,20 +140,21 @@
           </div>
         {/if}
         <div class="body">
-          {#if message.content}<p>{message.content}</p>{/if}
-          {#each message.embeds as { title, description }}
-            {#if title || description}
-              <blockquote>
-                {#if title}<strong>{title}</strong>{/if}
-                {#if description}<p>{description}</p>{/if}
-              </blockquote>
-            {/if}
-          {/each}
-          {#each message.attachments as { filename }}<p class="meta">Attachment: {filename}</p>{/each}
-          {#if !message.content && !message.embeds.length && !message.attachments.length}
-            <p class="meta">This message has no text to show</p>
-          {/if}
+          <MessageBody {message} onerror={(reason) => (failed = reason)} />
           {#if message.edited_timestamp}<p class="meta">Edited</p>{/if}
+        </div>
+        <div class={{ actions: true, open: deleting === message.id }}>
+          {#if deleting === message.id}
+            <button class="danger" onclick={() => remove(message)}>Delete for everyone</button>
+            <button onclick={() => (deleting = undefined)}>Keep</button>
+          {:else}
+            <button onclick={({ currentTarget }) => picker?.open(message, currentTarget)}>React</button>
+            <button onclick={() => ((editing = undefined), (replyTo = message))}>Reply</button>
+            {#if author.id === discord.user?.id}
+              <button onclick={() => ((replyTo = undefined), (editing = message))}>Edit</button>
+              <button onclick={() => (deleting = message.id)}>Delete</button>
+            {/if}
+          {/if}
         </div>
       </li>
     {/each}
@@ -124,6 +163,14 @@
     <p class="meta" role="status">{discord.loading ? "Loading messages" : "No messages here yet"}</p>
   {/if}
 </section>
+{#if failed}
+  <div class="failed" role="alert">
+    <p>{failed}</p>
+    <button onclick={() => (failed = "")}>Dismiss</button>
+  </div>
+{/if}
+<ReactionPicker bind:this={picker} onerror={(reason) => (failed = reason)} />
+<Composer bind:replyTo bind:editing />
 
 <style>
   header {
@@ -163,8 +210,10 @@
   }
 
   li {
+    position: relative;
     display: grid;
-    grid-template-columns: 36px minmax(0, 72ch);
+    grid-template-columns: 36px minmax(0, 1fr);
+    max-width: calc(72ch + 48px);
     column-gap: 12px;
     margin-top: 20px;
   }
@@ -214,11 +263,62 @@
     white-space: pre-wrap;
   }
 
-  blockquote {
-    margin: 4px 0;
-    padding: 12px;
+  /* Shown for the message under the pointer or with keyboard focus. */
+  .actions {
+    position: absolute;
+    top: -16px;
+    right: 0;
+    display: flex;
+    padding: 4px;
+    border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--raised);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  li:hover .actions,
+  .actions:focus-within,
+  .actions.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .actions button {
+    height: 28px;
+    margin: 0;
+    padding: 0 8px;
+    border-radius: 4px;
+    background: none;
+    color: var(--muted);
+    font-size: 14px;
+  }
+
+  .actions button:hover {
+    background: var(--ground);
+    color: var(--text);
+  }
+
+  .actions .danger {
+    color: var(--error);
+  }
+
+  .failed {
+    display: flex;
+    flex: none;
+    gap: 16px;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 24px 8px;
+    color: var(--error);
+    font-size: 14px;
+  }
+
+  .failed button {
+    height: 28px;
+    margin: 0;
+    padding: 0 8px;
+    font-size: 14px;
   }
 
   button {

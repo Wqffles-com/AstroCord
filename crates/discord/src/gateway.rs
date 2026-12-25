@@ -21,11 +21,13 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    Channel, Error, Guild, Message, ReadState, Relationship, Settings, User, identity::Identity,
+    Channel, Emoji, Error, Guild, Message, ReadState, Relationship, Settings, User,
+    identity::Identity,
 };
 
 const GUILDS: u32 = 1;
 const GUILD_MESSAGES: u32 = 1 << 9;
+const GUILD_MESSAGE_REACTIONS: u32 = 1 << 10;
 const MESSAGE_CONTENT: u32 = 1 << 15;
 // Lets Discord mark the channels a user account cannot view.
 const CHANNEL_OBFUSCATION: u32 = 1 << 15;
@@ -71,6 +73,23 @@ pub enum Event {
         channel_id: String,
         ids: Vec<String>,
     },
+    ReactionAdded {
+        reaction: ReactionChange,
+    },
+    ReactionRemoved {
+        reaction: ReactionChange,
+    },
+    /// Every reaction on a message, or every one with `emoji`.
+    ReactionsCleared {
+        message_id: String,
+        emoji: Option<Emoji>,
+    },
+    /// All active threads in `parent_ids`, or in the whole server without it.
+    ThreadsSynced {
+        guild_id: String,
+        parent_ids: Option<Vec<String>>,
+        threads: Vec<Channel>,
+    },
     /// New messages in servers that are not being watched.
     ChannelsUpdated {
         channels: Vec<LastMessage>,
@@ -87,6 +106,13 @@ pub enum Event {
     RelationshipRemoved {
         id: String,
     },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReactionChange {
+    user_id: String,
+    message_id: String,
+    emoji: Emoji,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -123,7 +149,7 @@ pub(crate) async fn listen(
     mut on_event: impl FnMut(Event),
 ) -> Error {
     let mut session = None;
-    let mut intents = GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT;
+    let mut intents = GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | MESSAGE_CONTENT;
     let mut delay = Duration::from_secs(1);
     loop {
         let started = Instant::now();
@@ -326,7 +352,7 @@ fn session_from(ready: &Value) -> Option<Session> {
 }
 
 /// Skips entries we cannot read, so one odd entry does not hide the others.
-fn list<T: DeserializeOwned>(value: Value) -> Vec<T> {
+pub(crate) fn list<T: DeserializeOwned>(value: Value) -> Vec<T> {
     let entries = match value {
         Value::Array(entries) => entries,
         _ => return Vec::new(),
@@ -361,6 +387,7 @@ fn parse(name: &str, mut d: Value) -> serde_json::Result<Vec<Event>> {
         "GUILD_CREATE" | "GUILD_DELETE" if d["unavailable"] == true => return Ok(vec![]),
         "GUILD_CREATE" => {
             let mut channels: Vec<Channel> = list(d["channels"].take());
+            channels.extend(list(d["threads"].take()));
             channels.retain(|channel| !channel.hidden());
             Event::GuildSaved {
                 channels: Some(channels),
@@ -374,7 +401,7 @@ fn parse(name: &str, mut d: Value) -> serde_json::Result<Vec<Event>> {
         "GUILD_DELETE" => Event::GuildRemoved {
             id: from_value(d["id"].take())?,
         },
-        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
             let channel: Channel = from_value(d)?;
             if channel.hidden() {
                 Event::ChannelRemoved { channel }
@@ -382,7 +409,7 @@ fn parse(name: &str, mut d: Value) -> serde_json::Result<Vec<Event>> {
                 Event::ChannelSaved { channel }
             }
         }
-        "CHANNEL_DELETE" => Event::ChannelRemoved {
+        "CHANNEL_DELETE" | "THREAD_DELETE" => Event::ChannelRemoved {
             channel: from_value(d)?,
         },
         "MESSAGE_CREATE" => Event::MessageCreated {
@@ -398,6 +425,23 @@ fn parse(name: &str, mut d: Value) -> serde_json::Result<Vec<Event>> {
         "MESSAGE_DELETE_BULK" => Event::MessagesRemoved {
             channel_id: from_value(d["channel_id"].take())?,
             ids: from_value(d["ids"].take())?,
+        },
+        "MESSAGE_REACTION_ADD" => Event::ReactionAdded {
+            reaction: from_value(d)?,
+        },
+        "MESSAGE_REACTION_REMOVE" => Event::ReactionRemoved {
+            reaction: from_value(d)?,
+        },
+        "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
+            Event::ReactionsCleared {
+                message_id: from_value(d["message_id"].take())?,
+                emoji: from_value(d["emoji"].take())?,
+            }
+        }
+        "THREAD_LIST_SYNC" => Event::ThreadsSynced {
+            guild_id: from_value(d["guild_id"].take())?,
+            parent_ids: from_value(d["channel_ids"].take())?,
+            threads: list(d["threads"].take()),
         },
         "CHANNEL_UNREAD_UPDATE" => Event::ChannelsUpdated {
             channels: list(d["channel_unread_updates"].take()),
@@ -649,6 +693,24 @@ mod tests {
         .await;
         assert!(matches!(error, Error::Closed(4014)));
         assert_eq!(names(&events)[0], "messageContentDisabled");
+    }
+
+    #[test]
+    fn threads_and_reactions_are_read() {
+        let thread = json!({"id": "3", "type": 11, "parent_id": "2", "name": "Lens",
+            "thread_metadata": {"archived": false}});
+        let sync = json!({"guild_id": "1", "threads": [thread], "members": []});
+        let events = parse("THREAD_LIST_SYNC", sync).unwrap();
+        assert!(matches!(
+            &events[..],
+            [Event::ThreadsSynced { parent_ids: None, threads, .. }] if threads.len() == 1
+        ));
+        let gone = json!({"channel_id": "2", "message_id": "4"});
+        let events = parse("MESSAGE_REACTION_REMOVE_ALL", gone).unwrap();
+        assert!(matches!(
+            events[..],
+            [Event::ReactionsCleared { emoji: None, .. }]
+        ));
     }
 
     #[test]
