@@ -1,7 +1,17 @@
 import { Channel as Updates, invoke } from "@tauri-apps/api/core";
 
 export type User = { id: string; username: string; global_name: string | null; avatar: string | null; bot: boolean };
-export type Guild = { id: string; name: string; icon: string | null; default_message_notifications: number };
+export type Guild = {
+  id: string;
+  name: string;
+  icon: string | null;
+  default_message_notifications: number;
+  roles: { id: string; name: string }[];
+  emojis: Emoji[];
+};
+export type Emoji = { id: string | null; name: string | null; animated: boolean };
+export type Reaction = { emoji: Emoji; count: number; me: boolean };
+type ReactionChange = { user_id: string; message_id: string; emoji: Emoji };
 export type Channel = {
   id: string;
   type: number;
@@ -11,18 +21,43 @@ export type Channel = {
   parent_id: string | null;
   last_message_id: string | null;
   recipients: User[];
+  thread_metadata: { archived: boolean } | null;
+};
+export type Attachment = {
+  id: string;
+  filename: string;
+  url: string;
+  proxy_url: string;
+  content_type: string | null;
+  size: number;
+  width: number | null;
+  height: number | null;
+};
+type EmbedImage = { proxy_url: string | null; width: number | null; height: number | null };
+export type Embed = {
+  title: string | null;
+  description: string | null;
+  url: string | null;
+  author: { name: string } | null;
+  footer: { text: string } | null;
+  image: EmbedImage | null;
+  thumbnail: EmbedImage | null;
+  fields: { name: string; value: string }[];
 };
 export type Message = {
   id: string;
+  type: number;
   channel_id: string;
   author: User;
   content: string;
   timestamp: string;
   edited_timestamp: string | null;
-  attachments: { filename: string }[];
-  embeds: { title: string | null; description: string | null }[];
+  attachments: Attachment[];
+  embeds: Embed[];
   mentions: User[];
   mention_everyone: boolean;
+  reactions: Reaction[];
+  referenced_message: Message | null;
 };
 export type Relationship = { id: string; type: number; user: User; nickname: string | null };
 type ReadState = { id: string; last_message_id: string | null; mention_count: number | null };
@@ -38,12 +73,16 @@ type Settings = Notifications & {
   channel_overrides: (Notifications & { channel_id: string })[];
 };
 
+export const REPLY = 19;
 export const ALL_MESSAGES = 0;
 export const ONLY_MENTIONS = 1;
 export const NOTHING = 2;
 export const INHERIT = 3;
 // Text and announcement channels.
 const READABLE = [0, 5];
+const THREADS = [10, 11, 12];
+// Forums and media channels hold only threads.
+const FORUMS = [15, 16];
 // The key for the settings of direct messages, which belong to no server.
 const DIRECT = "@me";
 
@@ -62,6 +101,9 @@ type Update =
   | { type: "channelSaved" | "channelRemoved"; channel: Channel }
   | { type: "messageCreated" | "messageUpdated"; message: Message }
   | { type: "messagesRemoved"; channel_id: string; ids: string[] }
+  | { type: "reactionAdded" | "reactionRemoved"; reaction: ReactionChange }
+  | { type: "reactionsCleared"; message_id: string; emoji: Emoji | null }
+  | { type: "threadsSynced"; guild_id: string; parent_ids: string[] | null; threads: Channel[] }
   | { type: "channelsUpdated"; channels: Pick<Channel, "id" | "last_message_id">[] }
   | { type: "readStateSaved"; read_state: ReadState }
   | { type: "settingsSaved"; settings: Settings }
@@ -151,8 +193,10 @@ function apply(update: Update) {
       break;
     }
     case "channelRemoved":
-      discord.channels = discord.channels.filter(({ id }) => id !== update.channel.id);
-      if (discord.channel?.id === update.channel.id) close();
+      discord.channels = discord.channels.filter(
+        (channel) => channel.id !== update.channel.id && !(isThread(channel) && channel.parent_id === update.channel.id),
+      );
+      if (discord.channel && !discord.channels.some(({ id }) => id === discord.channel?.id)) close();
       break;
     case "messageCreated":
       received(update.message);
@@ -160,7 +204,8 @@ function apply(update: Update) {
       break;
     case "messageUpdated": {
       const index = discord.messages.findIndex(({ id }) => id === update.message.id);
-      if (index >= 0) discord.messages[index] = update.message;
+      // Discord does not say here which reactions are ours. They have their own events.
+      if (index >= 0) discord.messages[index] = { ...update.message, reactions: discord.messages[index].reactions };
       break;
     }
     case "messagesRemoved":
@@ -172,6 +217,27 @@ function apply(update: Update) {
         }
       }
       break;
+    case "reactionAdded":
+    case "reactionRemoved":
+      changeReaction(update.reaction, update.type === "reactionAdded");
+      break;
+    case "reactionsCleared": {
+      const message = discord.messages.find(({ id }) => id === update.message_id);
+      const { emoji } = update;
+      if (message) message.reactions = emoji ? message.reactions.filter((r) => !sameEmoji(r.emoji, emoji)) : [];
+      break;
+    }
+    case "threadsSynced": {
+      const { guild_id, parent_ids, threads } = update;
+      const outdated = (c: Channel) =>
+        isThread(c) && c.guild_id === guild_id && (!parent_ids || parent_ids.includes(c.parent_id ?? ""));
+      discord.channels = discord.channels
+        // An open thread stays, also when it has been archived.
+        .filter((c) => !outdated(c) || c.id === discord.channel?.id)
+        .filter(({ id }) => !threads.some((thread) => thread.id === id))
+        .concat(threads.map((thread) => ({ ...thread, guild_id })));
+      break;
+    }
     case "channelsUpdated":
       for (const { id, last_message_id } of update.channels) {
         const channel = discord.channels.find((channel) => channel.id === id);
@@ -198,6 +264,24 @@ function apply(update: Update) {
       discord.loginError = update.reason;
       break;
   }
+}
+
+export const sameEmoji = (a: Emoji, b: Emoji) => (a.id || b.id ? a.id === b.id : a.name === b.name);
+
+function changeReaction({ user_id, message_id, emoji }: ReactionChange, added: boolean) {
+  const message = discord.messages.find(({ id }) => id === message_id);
+  if (!message) return;
+  const mine = user_id === discord.user?.id;
+  const known = message.reactions.find((reaction) => sameEmoji(reaction.emoji, emoji));
+  // Our own change is applied right away, and Discord reports it again.
+  if (mine && (known?.me ?? false) === added) return;
+  if (!known) {
+    if (added) message.reactions.push({ emoji, count: 1, me: mine });
+    return;
+  }
+  known.count += added ? 1 : -1;
+  if (mine) known.me = added;
+  if (known.count <= 0) message.reactions = message.reactions.filter((reaction) => reaction !== known);
 }
 
 /** The later of two message IDs. They are too large for a number, but longer means later. */
@@ -293,7 +377,9 @@ export function unreadIn(guildId: string | null) {
   };
 }
 
-export const isReadable = ({ type }: Channel) => READABLE.includes(type);
+export const isReadable = ({ type }: Channel) => READABLE.includes(type) || THREADS.includes(type);
+export const isThread = ({ type }: Channel) => THREADS.includes(type);
+export const isForum = ({ type }: Channel) => FORUMS.includes(type);
 
 /** Tells Discord that the open channel has been read to the end. */
 export function markRead() {
@@ -393,10 +479,92 @@ export async function loadOlder() {
     if (!current()) return;
     const known = new Set(target.map(({ id }) => id));
     target.unshift(...page.filter(({ id }) => !known.has(id)).reverse());
-    discord.hasOlder = page.length === PAGE;
+    // Messages we cannot read are left out, so a full page can hold a few less.
+    discord.hasOlder = page.length >= PAGE / 2;
   } catch (reason) {
     if (current()) discord.error = String(reason);
   } finally {
     if (current()) discord.loading = false;
   }
+}
+
+export type Outgoing = { content: string; replyTo?: string; files: File[] };
+
+export async function sendMessage(channelId: string, { content, replyTo, files }: Outgoing) {
+  const encoder = new TextEncoder();
+  const sizes = files.map(({ name, size }) => ({ name, size }));
+  const head = encoder.encode(JSON.stringify({ channelId, content, replyTo, files: sizes }));
+  const length = new DataView(new ArrayBuffer(4));
+  length.setUint32(0, head.length, true);
+  // One block of bytes, because file contents are slow to send as JSON.
+  const body = new Uint8Array(await new Blob([length, head, ...files]).arrayBuffer());
+  sent(await invoke<Message>("send_message", body));
+}
+
+export async function editMessage({ channel_id, id }: Message, content: string) {
+  apply({
+    type: "messageUpdated",
+    message: await invoke<Message>("edit_message", { channelId: channel_id, messageId: id, content }),
+  });
+}
+
+export async function deleteMessage({ channel_id, id }: Message) {
+  await invoke("delete_message", { channelId: channel_id, messageId: id });
+  apply({ type: "messagesRemoved", channel_id, ids: [id] });
+}
+
+/** Shows our message without waiting for the event, which may also have come first. */
+function sent(message: Message) {
+  if (message.channel_id !== discord.channel?.id || discord.messages.some(({ id }) => id === message.id)) return;
+  apply({ type: "messageCreated", message });
+}
+
+export async function react(message: Message, emoji: Emoji, add: boolean) {
+  await invoke("react", {
+    channelId: message.channel_id,
+    messageId: message.id,
+    emoji: emoji.id ? `${emoji.name}:${emoji.id}` : emoji.name,
+    add,
+  });
+  if (discord.user) changeReaction({ user_id: discord.user.id, message_id: message.id, emoji }, add);
+}
+
+export async function openConversation(userId: string) {
+  const known = discord.channels.find(({ type, recipients }) => type === 1 && recipients[0]?.id === userId);
+  const channel = known ?? (await invoke<Channel>("open_conversation", { userId }));
+  if (!known) apply({ type: "channelSaved", channel });
+  open(channel);
+}
+
+export const openLink = (url: string) => invoke("open_link", { url }).catch(() => {});
+
+export const guildOf = (channel?: Channel) => discord.guilds.find(({ id }) => id === channel?.guild_id);
+
+/** Everyone we know of in the open channel. */
+// shortcut: only people who wrote or were mentioned, search the server's members once there is a member list.
+export function people() {
+  const known = new Map<string, User>();
+  for (const { author, mentions } of discord.messages) {
+    for (const user of [author, ...mentions]) known.set(user.id, user);
+  }
+  for (const user of discord.channel?.recipients ?? []) known.set(user.id, user);
+  return [...known.values()];
+}
+
+/** What can be written in the open channel, and what Discord wants to get for it. */
+export function tokens() {
+  const guild = guildOf(discord.channel);
+  const channels = guild ? channelsOf(guild.id).filter(isReadable) : [];
+  return [
+    ...people().map((user) => ({ text: `@${user.username}`, code: `<@${user.id}>`, label: displayName(user) })),
+    ...(guild?.roles ?? [])
+      .filter(({ id }) => id !== guild?.id)
+      .map(({ id, name }) => ({ text: `@${name}`, code: `<@&${id}>`, label: "Role" })),
+    ...channels.map(({ id, name }) => ({ text: `#${name}`, code: `<#${id}>`, label: "" })),
+    ...(guild?.emojis ?? []).map(({ id, name, animated }) => ({
+      text: `:${name}:`,
+      code: `<${animated ? "a" : ""}:${name}:${id}>`,
+      label: "",
+    })),
+  ];
 }

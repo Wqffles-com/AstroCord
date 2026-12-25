@@ -2,14 +2,17 @@
 
 mod gateway;
 mod identity;
+mod limits;
 
 use std::time::Duration;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use identity::Identity;
+use limits::Limits;
 use reqwest::{
-    Method, RequestBuilder, Response, StatusCode,
+    Method, RequestBuilder, Response, StatusCode, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
+    multipart::{Form, Part},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -20,6 +23,7 @@ pub use gateway::Event;
 const BOT_API: &str = "https://discord.com/api/v10";
 // The version the official client uses, which the community documentation describes.
 const USER_API: &str = "https://discord.com/api/v9";
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const GATEWAY: &str = "wss://gateway.discord.gg";
 
 /// What someone signs in with.
@@ -39,8 +43,14 @@ pub enum Error {
     InvalidToken,
     #[error("Discord refused this request. This account may not have access.")]
     Forbidden,
-    #[error("Too many attempts. Wait a minute and try again.")]
-    RateLimited,
+    #[error("Discord refused this: {0}")]
+    Rejected(String),
+    #[error("Discord wants a captcha for this. Do it once in the official app, then try again.")]
+    Captcha,
+    #[error("This is too large for Discord. Send smaller files.")]
+    TooLarge,
+    #[error("Discord asks you to wait {0} seconds before you try again.")]
+    RateLimited(u64),
     #[error("Discord returned an error ({0}). Try again later.")]
     Status(StatusCode),
     #[error("Could not reach Discord. Check your connection and try again.")]
@@ -76,8 +86,15 @@ pub struct Channel {
     /// The other people in a direct message.
     #[serde(default)]
     pub recipients: Vec<User>,
+    /// Only threads have this.
+    pub thread_metadata: Option<ThreadMetadata>,
     #[serde(default, skip_serializing)]
     flags: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ThreadMetadata {
+    pub archived: bool,
 }
 
 impl Channel {
@@ -94,6 +111,33 @@ pub struct Guild {
     pub icon: Option<String>,
     #[serde(default)]
     pub default_message_notifications: u8,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+    #[serde(default)]
+    pub emojis: Vec<Emoji>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+}
+
+/// Standard emoji have no `id`, and their `name` is the emoji itself.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Emoji {
+    pub id: Option<String>,
+    // Missing when a custom emoji has been deleted.
+    pub name: Option<String>,
+    #[serde(default)]
+    pub animated: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Reaction {
+    pub emoji: Emoji,
+    pub count: u32,
+    pub me: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -170,18 +214,59 @@ fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::E
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Attachment {
+    pub id: String,
     pub filename: String,
+    pub url: String,
+    pub proxy_url: String,
+    pub content_type: Option<String>,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Embed {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub url: Option<String>,
+    pub author: Option<EmbedAuthor>,
+    pub footer: Option<EmbedFooter>,
+    pub image: Option<EmbedImage>,
+    pub thumbnail: Option<EmbedImage>,
+    #[serde(default)]
+    pub fields: Vec<EmbedField>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EmbedAuthor {
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EmbedFooter {
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EmbedImage {
+    pub proxy_url: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EmbedField {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Message {
     pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
     pub channel_id: String,
     pub author: User,
     pub content: String,
@@ -193,6 +278,16 @@ pub struct Message {
     pub mentions: Vec<User>,
     #[serde(default)]
     pub mention_everyone: bool,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    /// What a reply answers. Missing when that has been deleted.
+    pub referenced_message: Option<Box<Message>>,
+}
+
+/// A file to send with a message.
+pub struct File {
+    pub name: String,
+    pub data: Vec<u8>,
 }
 
 /// One signed-in account.
@@ -201,6 +296,7 @@ pub struct Client {
     api: String,
     gateway: String,
     identity: Identity,
+    limits: Limits,
     active_guild: watch::Sender<Option<u64>>,
 }
 
@@ -231,6 +327,7 @@ impl Client {
             api: api.into(),
             gateway: GATEWAY.into(),
             identity,
+            limits: Limits::default(),
             active_guild: watch::Sender::new(None),
         })
     }
@@ -248,8 +345,80 @@ impl Client {
     ) -> Result<Vec<Message>, Error> {
         let path = format!("/channels/{channel_id}/messages");
         let before = before.map(|id| ("before", id));
-        self.json(Method::GET, &path, |request| {
-            request.query(before.as_slice())
+        let messages: Value = self
+            .json(Method::GET, &path, |request| {
+                request.query(before.as_slice())
+            })
+            .await?;
+        Ok(gateway::list(messages))
+    }
+
+    /// Sends a message, as a reply when `reply_to` is given.
+    pub async fn send_message(
+        &self,
+        channel_id: u64,
+        content: &str,
+        reply_to: Option<u64>,
+        files: &[File],
+    ) -> Result<Message, Error> {
+        let mut body = json!({"content": content});
+        if let Some(id) = reply_to {
+            body["message_reference"] = json!({"message_id": id.to_string()});
+        }
+        let path = format!("/channels/{channel_id}/messages");
+        self.json(Method::POST, &path, |request| {
+            if files.is_empty() {
+                return request.json(&body);
+            }
+            let form = Form::new().text("payload_json", body.to_string());
+            let form = files.iter().enumerate().fold(form, |form, (index, file)| {
+                let part = Part::bytes(file.data.clone()).file_name(file.name.clone());
+                form.part(format!("files[{index}]"), part)
+            });
+            request.multipart(form).timeout(UPLOAD_TIMEOUT)
+        })
+        .await
+    }
+
+    pub async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        content: &str,
+    ) -> Result<Message, Error> {
+        let path = format!("/channels/{channel_id}/messages/{message_id}");
+        self.json(Method::PATCH, &path, |request| {
+            request.json(&json!({"content": content}))
+        })
+        .await
+    }
+
+    pub async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), Error> {
+        let path = format!("/channels/{channel_id}/messages/{message_id}");
+        self.send(Method::DELETE, &path, |request| request).await?;
+        Ok(())
+    }
+
+    /// Adds or removes our own reaction. `emoji` is a standard emoji, or `name:id` for a custom one.
+    pub async fn react(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        emoji: &str,
+        add: bool,
+    ) -> Result<(), Error> {
+        let method = if add { Method::PUT } else { Method::DELETE };
+        let emoji = path_segment(emoji);
+        let path = format!("/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me");
+        self.send(method, &path, |request| request).await?;
+        Ok(())
+    }
+
+    /// Returns the direct message with someone, and creates it when needed. User accounts only.
+    pub async fn open_conversation(&self, user_id: u64) -> Result<Channel, Error> {
+        let body = json!({"recipients": [user_id.to_string()]});
+        self.json(Method::POST, "/users/@me/channels", |request| {
+            request.json(&body)
         })
         .await
     }
@@ -303,7 +472,7 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        build: impl FnOnce(RequestBuilder) -> RequestBuilder,
+        build: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<T, Error> {
         Ok(self.send(method, path, build).await?.json().await?)
     }
@@ -312,18 +481,44 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        build: impl FnOnce(RequestBuilder) -> RequestBuilder,
+        build: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response, Error> {
-        let request = self.http.request(method, format!("{}{path}", self.api));
-        let response = build(request).send().await?;
+        let route = limits::route(&method, path);
+        let url = format!("{}{path}", self.api);
+        let mut attempts = 0;
+        let response = loop {
+            self.limits.wait(&route).await?;
+            let request = self.http.request(method.clone(), &url);
+            let response = build(request).send().await?;
+            self.limits.update(&route, &response);
+            attempts += 1;
+            if response.status() != StatusCode::TOO_MANY_REQUESTS || attempts == 3 {
+                break response;
+            }
+        };
         match response.status() {
             status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED => Err(Error::InvalidToken),
-            StatusCode::FORBIDDEN => Err(Error::Forbidden),
-            StatusCode::TOO_MANY_REQUESTS => Err(Error::RateLimited),
-            status => Err(Error::Status(status)),
+            StatusCode::PAYLOAD_TOO_LARGE => Err(Error::TooLarge),
+            StatusCode::TOO_MANY_REQUESTS => Err(Error::RateLimited(60)),
+            status => {
+                let body: Value = response.json().await.unwrap_or_default();
+                Err(match body["message"].as_str() {
+                    _ if body.get("captcha_key").is_some() => Error::Captcha,
+                    Some(message) if status.is_client_error() => Error::Rejected(message.into()),
+                    _ if status == StatusCode::FORBIDDEN => Error::Forbidden,
+                    _ => Error::Status(status),
+                })
+            }
         }
     }
+}
+
+/// Encodes text so it stays one part of a URL path.
+fn path_segment(text: &str) -> String {
+    let mut url = Url::parse("http://x").expect("a valid URL");
+    url.path_segments_mut().expect("a base URL").push(text);
+    url.path()[1..].into()
 }
 
 #[cfg(test)]
@@ -408,10 +603,8 @@ mod tests {
             result("401 Unauthorized").await,
             Error::InvalidToken
         ));
-        assert!(matches!(
-            result("429 Too Many Requests").await,
-            Error::RateLimited
-        ));
+        let limited = "429 Too Many Requests\r\nretry-after: 1337";
+        assert!(matches!(result(limited).await, Error::RateLimited(1337)));
         assert!(matches!(
             result("503 Service Unavailable").await,
             Error::Status(_)
@@ -473,5 +666,75 @@ mod tests {
         assert_eq!(properties["client_build_number"], 123);
         let user_agent = properties["browser_user_agent"].as_str().unwrap();
         assert!(stealth.contains(&format!("user-agent: {user_agent}\r\n")));
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_file_is_sent_as_a_form() {
+        let reply = r#"{"id":"9","channel_id":"7","author":{"id":"1","username":"nova"},"content":"hi",
+            "timestamp":"2026-01-01T00:00:00Z","attachments":[],"embeds":[]}"#;
+        let file = File {
+            name: "sky.txt".into(),
+            data: b"clear".into(),
+        };
+        let (sent, request) = serve(
+            &account("abc", true, false),
+            "200 OK",
+            reply,
+            async |client| client.send_message(7, "hi", Some(8), &[file]).await,
+        )
+        .await;
+        assert_eq!(sent.unwrap().id, "9");
+        assert!(request.starts_with("POST /channels/7/messages "));
+        let body = json!({"content": "hi", "message_reference": {"message_id": "8"}});
+        assert!(request.contains(&body.to_string()));
+        assert!(request.contains("name=\"files[0]\"; filename=\"sky.txt\""));
+        assert!(request.contains("clear"));
+    }
+
+    #[tokio::test]
+    async fn an_emoji_cannot_change_the_path() {
+        let path = async |emoji: &str| {
+            let account = account("abc", true, false);
+            let (_, request) = serve(&account, "204 No Content", "", async |client| {
+                client.react(7, 8, emoji, true).await
+            })
+            .await;
+            request.split(' ').nth(1).unwrap().to_owned()
+        };
+        assert!(path("star:5").await.ends_with("/reactions/star:5/@me"));
+        assert!(
+            path("#\u{fe0f}\u{20e3}")
+                .await
+                .contains("/reactions/%23%EF")
+        );
+        assert!(
+            path("a/../b?")
+                .await
+                .ends_with("/reactions/a%2F..%2Fb%3F/@me")
+        );
+    }
+
+    #[tokio::test]
+    async fn discord_explains_a_refusal() {
+        let body = r#"{"message":"Cannot send messages to this user","code":50007}"#;
+        let error = call("403 Forbidden", body).await.0.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Discord refused this: Cannot send messages to this user"
+        );
+        let captcha = call("400 Bad Request", r#"{"captcha_key":["captcha-required"]}"#).await;
+        assert!(matches!(captcha.0.unwrap_err(), Error::Captcha));
+    }
+
+    #[tokio::test]
+    async fn one_odd_message_does_not_hide_the_others() {
+        let body = r#"[{"id":"9","channel_id":"7","author":{"id":"1","username":"nova"},"content":"hi","type":19,
+            "timestamp":"2026-01-01T00:00:00Z","attachments":[],"embeds":[{"author":{}}]},{"id":"8"}]"#;
+        let account = account("abc", true, false);
+        let (messages, _) = serve(&account, "200 OK", body, async |client| {
+            client.messages(7, None).await
+        })
+        .await;
+        assert_eq!(messages.unwrap().len(), 1);
     }
 }

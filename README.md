@@ -2,7 +2,7 @@
 
 A Discord client built from scratch in Rust, with [Tauri](https://tauri.app) and its own UI. It does not load the Discord client or web UI.
 
-AstroCord is at an early stage. You can sign in with a bot or a user account and read along: servers, channels, message history and live messages. User accounts also get friends, direct messages, unread markers and notification settings. You cannot send messages yet. The [roadmap](ROADMAP.md) shows what comes next.
+AstroCord is at an early stage. You can sign in with a bot or a user account to read and write messages in servers and threads, with replies, reactions, files, mentions and markdown. User accounts also get friends, direct messages, unread markers and notification settings. The [roadmap](ROADMAP.md) shows what comes next.
 
 For a bot to see message text, turn on Message Content Intent on the Bot page in the Discord Developer Portal.
 
@@ -19,7 +19,7 @@ npm install
 npm run tauri dev
 ```
 
-Run the tests with `cargo test --workspace` and make a release build with `npm run tauri build`.
+Run the tests with `cargo test --workspace` and `npm test`, and make a release build with `npm run tauri build`.
 
 ## Layout
 

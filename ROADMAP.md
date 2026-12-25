@@ -25,15 +25,16 @@ Discord does not allow third-party clients for user accounts, and using one can 
 
 ## 3. Take part
 
-- [ ] Send, edit, delete and reply to messages
-- [ ] Markdown, mentions, emoji and reactions
-- [ ] Attachments and embeds
-- [ ] Threads, and new conversations with friends
-- [ ] REST rate limits handled for every request
+- [x] Send, edit, delete and reply to messages
+- [x] Markdown, mentions, emoji and reactions
+- [x] Attachments and embeds
+- [x] Read and write in threads, and start conversations with friends
+- [x] REST rate limits handled for every request
 
 ## 4. Daily use
 
-- [ ] Member list and roles
+- [ ] Member list and roles, and mentions of anyone in the server
+- [ ] Start threads and forum posts
 - [ ] Hide channels a bot cannot read
 - [ ] Search in loaded messages, and a quick switcher
 - [ ] Desktop notifications
