@@ -17,24 +17,24 @@ Each milestone ends with something you can use. The order can change, and there 
 
 ## 2. User accounts
 
-Discord does not allow third-party clients for user accounts, and using one can get an account banned. The app will say so before anyone signs in.
+Discord does not allow third-party clients for user accounts, and using one can get an account banned. The app says so before anyone signs in.
 
-- [ ] Sign in with a user account
-- [ ] Stealth mode: an optional setting that sends the user agent and client properties of the official client. It cannot promise that Discord will not notice
-- [ ] Friends, unread state and notification settings
+- [x] Sign in with a user account
+- [x] Stealth mode: an optional setting that sends the user agent and client properties of the official client. It cannot promise that Discord will not notice
+- [x] Friends, unread state and notification settings
 
 ## 3. Take part
 
 - [ ] Send, edit, delete and reply to messages
 - [ ] Markdown, mentions, emoji and reactions
 - [ ] Attachments and embeds
-- [ ] Direct messages and threads
+- [ ] Threads, and new conversations with friends
 - [ ] REST rate limits handled for every request
 
 ## 4. Daily use
 
 - [ ] Member list and roles
-- [ ] Hide channels the account cannot read
+- [ ] Hide channels a bot cannot read
 - [ ] Search in loaded messages, and a quick switcher
 - [ ] Desktop notifications
 - [ ] Several accounts side by side

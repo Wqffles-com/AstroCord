@@ -3,6 +3,8 @@
   import { connect, discord } from "./discord.svelte";
 
   let token = $state("");
+  let user = $state(false);
+  let stealth = $state(false);
   let connecting = $state(false);
   let input = $state<HTMLInputElement>();
 
@@ -11,13 +13,13 @@
     if (connecting) return;
     discord.loginError = "";
     if (!token.trim()) {
-      discord.loginError = "Paste a bot token first.";
+      discord.loginError = "Paste a token first.";
       input?.focus();
       return;
     }
     connecting = true;
     try {
-      await connect(token);
+      await connect({ token, user, stealth });
     } catch (reason) {
       discord.loginError = String(reason);
       input?.focus();
@@ -29,10 +31,27 @@
 
 <main>
   <div>
-    <h1>Add your bot to AstroCord</h1>
-    <p>Copy its token from the Bot page in the Discord Developer Portal.</p>
+    <h1>Sign in to AstroCord</h1>
     <form onsubmit={submit} novalidate>
-      <label for="token">Bot token</label>
+      <fieldset>
+        <legend>Account</legend>
+        <label><input type="radio" bind:group={user} value={false} /> Bot</label>
+        <label><input type="radio" bind:group={user} value={true} /> Your own account</label>
+      </fieldset>
+      {#if user}
+        <p class="warning">
+          Discord does not allow other clients for your own account and can ban you for using one. Try an account you can
+          afford to lose.
+        </p>
+        <label class="option">
+          <input type="checkbox" bind:checked={stealth} aria-describedby="stealth-note" />
+          Stealth mode
+        </label>
+        <p id="stealth-note" class="note">
+          Sends the user agent and client details of Discord in Chrome. Discord may still notice.
+        </p>
+      {/if}
+      <label class="field" for="token">{user ? "Account token" : "Bot token"}</label>
       <input
         id="token"
         type="password"
@@ -45,7 +64,10 @@
       />
       <p id="token-error" class="error" role="alert">{discord.loginError}</p>
       <p id="token-note" class="note">
-        AstroCord sends the token only to Discord and saves it in your system keychain.
+        {user
+          ? "Anyone with this token controls your account."
+          : "Copy it from the Bot page in the Discord Developer Portal."}
+        AstroCord sends it only to Discord and saves it in your system keychain.
       </p>
       <button aria-disabled={connecting}>{connecting ? "Connecting" : "Connect"}</button>
     </form>
@@ -83,13 +105,48 @@
     margin-top: 32px;
   }
 
-  label {
+  fieldset {
+    display: flex;
+    gap: 24px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  legend,
+  .field {
     display: block;
     margin-bottom: 8px;
+    padding: 0;
     font-weight: 500;
   }
 
-  input {
+  .field {
+    margin-top: 24px;
+  }
+
+  fieldset label,
+  .option {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    min-height: 32px;
+  }
+
+  .warning {
+    margin-top: 12px;
+    color: var(--star);
+  }
+
+  .option {
+    margin-top: 12px;
+  }
+
+  .option + .note {
+    margin-top: 0;
+  }
+
+  #token {
     width: 100%;
     height: 44px;
     padding: 0 12px;
@@ -99,7 +156,7 @@
     color: var(--text);
   }
 
-  input[aria-invalid="true"] {
+  #token[aria-invalid="true"] {
     border-color: var(--error);
   }
 

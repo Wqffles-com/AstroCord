@@ -3,27 +3,45 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::{Instant, interval_at, sleep, timeout};
+use tokio::{
+    sync::watch,
+    time::{Instant, interval_at, sleep, timeout},
+};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message as Frame, protocol::CloseFrame},
+    connect_async_with_config,
+    tungstenite::{
+        Message as Frame,
+        client::IntoClientRequest,
+        http::header::USER_AGENT,
+        protocol::{CloseFrame, WebSocketConfig},
+    },
 };
 
-use crate::{Channel, Error, Guild, Message, User};
+use crate::{
+    Channel, Error, Guild, Message, ReadState, Relationship, Settings, User, identity::Identity,
+};
 
 const GUILDS: u32 = 1;
 const GUILD_MESSAGES: u32 = 1 << 9;
 const MESSAGE_CONTENT: u32 = 1 << 15;
+// Lets Discord mark the channels a user account cannot view.
+const CHANNEL_OBFUSCATION: u32 = 1 << 15;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Event {
     /// A new session. Everything known before it is outdated.
+    /// Bots only get `user`.
     Ready {
         user: User,
+        private_channels: Vec<Channel>,
+        relationships: Vec<Relationship>,
+        read_states: Vec<ReadState>,
+        settings: Vec<Settings>,
     },
     /// The previous session continues without gaps.
     Resumed,
@@ -53,6 +71,28 @@ pub enum Event {
         channel_id: String,
         ids: Vec<String>,
     },
+    /// New messages in servers that are not being watched.
+    ChannelsUpdated {
+        channels: Vec<LastMessage>,
+    },
+    ReadStateSaved {
+        read_state: ReadState,
+    },
+    SettingsSaved {
+        settings: Settings,
+    },
+    RelationshipSaved {
+        relationship: Relationship,
+    },
+    RelationshipRemoved {
+        id: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LastMessage {
+    id: String,
+    last_message_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,13 +116,27 @@ enum End {
     Fatal(Error),
 }
 
-pub(crate) async fn listen(url: &str, token: &str, mut on_event: impl FnMut(Event)) -> Error {
+pub(crate) async fn listen(
+    url: &str,
+    identity: &Identity,
+    mut active_guild: watch::Receiver<Option<u64>>,
+    mut on_event: impl FnMut(Event),
+) -> Error {
     let mut session = None;
     let mut intents = GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT;
     let mut delay = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        match connect(url, token, intents, &mut session, &mut on_event).await {
+        match connect(
+            url,
+            identity,
+            intents,
+            &mut active_guild,
+            &mut session,
+            &mut on_event,
+        )
+        .await
+        {
             End::Fatal(Error::Closed(4014)) if intents & MESSAGE_CONTENT != 0 => {
                 intents &= !MESSAGE_CONTENT;
                 on_event(Event::MessageContentDisabled);
@@ -103,14 +157,31 @@ pub(crate) async fn listen(url: &str, token: &str, mut on_event: impl FnMut(Even
 /// Runs one connection until it ends.
 async fn connect(
     default_url: &str,
-    token: &str,
+    identity: &Identity,
     intents: u32,
+    active_guild: &mut watch::Receiver<Option<u64>>,
     session: &mut Option<Session>,
     on_event: &mut impl FnMut(Event),
 ) -> End {
     let base = session.as_ref().map_or(default_url, |s| s.url.as_str());
-    let url = format!("{}/?v=10&encoding=json", base.trim_end_matches('/'));
-    let Ok(Ok((mut socket, _))) = timeout(CONNECT_TIMEOUT, connect_async(url)).await else {
+    let version = if identity.user { 9 } else { 10 };
+    let url = format!("{}/?v={version}&encoding=json", base.trim_end_matches('/'));
+    let request = url.into_client_request().map(|mut request| {
+        if let Ok(user_agent) = identity.user_agent.parse() {
+            request.headers_mut().insert(USER_AGENT, user_agent);
+        }
+        request
+    });
+    let Ok(request) = request else {
+        *session = None;
+        return End::Dropped;
+    };
+    // The first event of a user account in many servers can exceed the default limits.
+    let config = WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None);
+    let connecting = connect_async_with_config(request, Some(config), false);
+    let Ok(Ok((mut socket, _))) = timeout(CONNECT_TIMEOUT, connecting).await else {
         // The host for resuming may be gone, so use the general one next time.
         if let Some(session) = session {
             session.url = default_url.into();
@@ -132,14 +203,17 @@ async fn connect(
 
     let login = match session {
         Some(s) => json!({"op": 6, "d": {
-            "token": token, "session_id": s.id, "seq": s.sequence
+            "token": identity.token, "session_id": s.id, "seq": s.sequence
+        }}),
+        None if identity.user => json!({"op": 2, "d": {
+            "token": identity.token,
+            "capabilities": CHANNEL_OBFUSCATION,
+            "properties": identity.properties
         }}),
         None => json!({"op": 2, "d": {
-            "token": token,
+            "token": identity.token,
             "intents": intents,
-            "properties": {
-                "os": std::env::consts::OS, "browser": "AstroCord", "device": "AstroCord"
-            }
+            "properties": identity.properties
         }}),
     };
     if socket.send(Frame::text(login.to_string())).await.is_err() {
@@ -148,6 +222,7 @@ async fn connect(
 
     let mut heartbeat = interval_at(Instant::now() + period.mul_f64(jitter()), period);
     let mut acknowledged = true;
+    let mut ready = false;
     loop {
         let frame = tokio::select! {
             _ = heartbeat.tick() => {
@@ -156,6 +231,19 @@ async fn connect(
                 }
                 acknowledged = false;
                 None
+            }
+            Ok(()) = active_guild.changed(), if ready && identity.user => {
+                let guild = *active_guild.borrow_and_update();
+                if let Some(id) = guild {
+                    let options = json!({"typing": true, "activities": true, "threads": true});
+                    let watch = json!({"op": 37, "d": {
+                        "subscriptions": {id.to_string(): options}
+                    }});
+                    if socket.send(Frame::text(watch.to_string())).await.is_err() {
+                        return End::Dropped;
+                    }
+                }
+                continue;
             }
             frame = socket.next() => match frame {
                 Some(Ok(frame)) => Some(frame),
@@ -180,7 +268,14 @@ async fn connect(
                     return End::Dropped;
                 }
             }
-            Some(0) => dispatch(payload.unwrap(), session, on_event),
+            Some(0) => {
+                let payload = payload.unwrap();
+                if matches!(payload.t.as_deref(), Some("READY" | "RESUMED")) {
+                    ready = true;
+                    active_guild.mark_changed();
+                }
+                dispatch(payload, session, on_event);
+            }
             Some(7) => return End::Dropped,
             Some(9) => {
                 if payload.unwrap().d != true {
@@ -217,7 +312,7 @@ fn dispatch(payload: Payload, session: &mut Option<Session>, on_event: &mut impl
         session.sequence = sequence;
     }
     // An event we cannot read must not take down the connection.
-    if let Ok(Some(event)) = parse(&name, d) {
+    for event in parse(&name, d).unwrap_or_default() {
         on_event(event);
     }
 }
@@ -230,19 +325,48 @@ fn session_from(ready: &Value) -> Option<Session> {
     })
 }
 
-fn parse(name: &str, mut d: Value) -> serde_json::Result<Option<Event>> {
+/// Skips entries we cannot read, so one odd entry does not hide the others.
+fn list<T: DeserializeOwned>(value: Value) -> Vec<T> {
+    let entries = match value {
+        Value::Array(entries) => entries,
+        _ => return Vec::new(),
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect()
+}
+
+fn parse(name: &str, mut d: Value) -> serde_json::Result<Vec<Event>> {
     use serde_json::from_value;
-    Ok(Some(match name {
-        "READY" => Event::Ready {
-            user: from_value(d["user"].take())?,
-        },
+    Ok(vec![match name {
+        "READY" => {
+            let mut read_states: Vec<ReadState> = list(d["read_state"].take());
+            read_states.retain(|state| state.read_state_type == 0);
+            let ready = Event::Ready {
+                user: from_value(d["user"].take())?,
+                private_channels: list(d["private_channels"].take()),
+                relationships: list(d["relationships"].take()),
+                read_states,
+                settings: list(d["user_guild_settings"].take()),
+            };
+            // User accounts get their servers here, bots in separate events.
+            let guilds = list::<Value>(d["guilds"].take())
+                .into_iter()
+                .flat_map(|guild| parse("GUILD_CREATE", guild).unwrap_or_default());
+            return Ok([ready].into_iter().chain(guilds).collect());
+        }
         "RESUMED" => Event::Resumed,
         // An outage, not a removal: keep showing the server.
-        "GUILD_CREATE" | "GUILD_DELETE" if d["unavailable"] == true => return Ok(None),
-        "GUILD_CREATE" => Event::GuildSaved {
-            channels: Some(from_value(d["channels"].take())?),
-            guild: from_value(d)?,
-        },
+        "GUILD_CREATE" | "GUILD_DELETE" if d["unavailable"] == true => return Ok(vec![]),
+        "GUILD_CREATE" => {
+            let mut channels: Vec<Channel> = list(d["channels"].take());
+            channels.retain(|channel| !channel.hidden());
+            Event::GuildSaved {
+                channels: Some(channels),
+                guild: from_value(d)?,
+            }
+        }
         "GUILD_UPDATE" => Event::GuildSaved {
             channels: None,
             guild: from_value(d)?,
@@ -250,9 +374,14 @@ fn parse(name: &str, mut d: Value) -> serde_json::Result<Option<Event>> {
         "GUILD_DELETE" => Event::GuildRemoved {
             id: from_value(d["id"].take())?,
         },
-        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => Event::ChannelSaved {
-            channel: from_value(d)?,
-        },
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
+            let channel: Channel = from_value(d)?;
+            if channel.hidden() {
+                Event::ChannelRemoved { channel }
+            } else {
+                Event::ChannelSaved { channel }
+            }
+        }
         "CHANNEL_DELETE" => Event::ChannelRemoved {
             channel: from_value(d)?,
         },
@@ -270,8 +399,24 @@ fn parse(name: &str, mut d: Value) -> serde_json::Result<Option<Event>> {
             channel_id: from_value(d["channel_id"].take())?,
             ids: from_value(d["ids"].take())?,
         },
-        _ => return Ok(None),
-    }))
+        "CHANNEL_UNREAD_UPDATE" => Event::ChannelsUpdated {
+            channels: list(d["channel_unread_updates"].take()),
+        },
+        "MESSAGE_ACK" => {
+            let read_state: ReadState = from_value(d)?;
+            Event::ReadStateSaved { read_state }
+        }
+        "USER_GUILD_SETTINGS_UPDATE" => Event::SettingsSaved {
+            settings: from_value(d)?,
+        },
+        "RELATIONSHIP_ADD" => Event::RelationshipSaved {
+            relationship: from_value(d)?,
+        },
+        "RELATIONSHIP_REMOVE" => Event::RelationshipRemoved {
+            id: from_value(d["id"].take())?,
+        },
+        _ => return Ok(vec![]),
+    }])
 }
 
 /// Spreads the first heartbeat of many clients, so it need not be truly random.
@@ -283,6 +428,7 @@ fn jitter() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Account;
     use std::{cell::RefCell, future::Future};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::{WebSocketStream, accept_async};
@@ -342,10 +488,27 @@ mod tests {
     async fn run<F: Future<Output = ()>>(
         server: impl FnOnce(TcpListener, String) -> F,
     ) -> (Error, RefCell<Vec<Event>>) {
+        run_as(false, server).await
+    }
+
+    async fn run_as<F: Future<Output = ()>>(
+        user: bool,
+        server: impl FnOnce(TcpListener, String) -> F,
+    ) -> (Error, RefCell<Vec<Event>>) {
+        let account = Account {
+            token: "abc".into(),
+            user,
+            stealth: false,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let events = RefCell::new(Vec::new());
-        let client = listen(&url, "abc", |event| events.borrow_mut().push(event));
+        let identity = Identity::with_build(&account, 1);
+        let (guild, active_guild) = watch::channel(None);
+        guild.send_replace(Some(9));
+        let client = listen(&url, &identity, active_guild, |event| {
+            events.borrow_mut().push(event)
+        });
         let both = async { tokio::join!(client, server(listener, url.clone())) };
         let (error, ()) = timeout(Duration::from_secs(20), both).await.unwrap();
         (error, events)
@@ -414,6 +577,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_account_gets_everything_at_once_and_watches_a_server() {
+        let (_, events) = run_as(true, |listener, url| async move {
+            let (mut socket, login) = accept(&listener, 60_000).await;
+            assert_eq!(login["d"]["capabilities"], CHANNEL_OBFUSCATION);
+            assert!(login["d"].get("intents").is_none());
+            let user = |id: &str| json!({"id": id, "username": "nova"});
+            let ready = json!({"op": 0, "s": 1, "t": "READY", "d": {
+                "session_id": "s1", "resume_gateway_url": url, "user": user("1"),
+                "private_channels": [{"id": "7", "type": 1, "recipients": [user("2")]}],
+                "relationships": [
+                    {"id": "2", "type": 1, "user": user("2"), "nickname": null},
+                    {"id": "broken"}
+                ],
+                "read_state": [
+                    {"id": "7", "last_message_id": 0, "mention_count": 2},
+                    {"id": "1", "read_state_type": 2, "last_acked_id": "5"}
+                ],
+                "user_guild_settings": [{
+                    "guild_id": null, "muted": false, "mute_config": null,
+                    "message_notifications": 3, "channel_overrides": []
+                }],
+                "guilds": [
+                    {"id": "8", "unavailable": true},
+                    {"id": "9", "name": "Lab", "channels": [
+                        {"id": "5", "type": 0, "name": "general"},
+                        {"id": "6", "type": 0, "name": "___hidden___", "flags": 1 << 17}
+                    ]}
+                ]
+            }});
+            send(&mut socket, ready).await;
+            let watch = receive(&mut socket).await;
+            assert_eq!(watch["op"], 37);
+            assert_eq!(watch["d"]["subscriptions"]["9"]["typing"], true);
+            close(socket, 4004).await;
+        })
+        .await;
+        assert_eq!(names(&events), ["ready", "guildSaved"]);
+        let events = serde_json::to_value(events.into_inner()).unwrap();
+        assert_eq!(events[0]["relationships"].as_array().unwrap().len(), 1);
+        assert_eq!(events[0]["read_states"].as_array().unwrap().len(), 1);
+        assert_eq!(events[0]["read_states"][0]["last_message_id"], "0");
+        assert_eq!(events[0]["settings"][0]["message_notifications"], 3);
+        assert_eq!(events[1]["channels"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn reconnects_when_heartbeats_go_unanswered() {
         run(|listener, _| async move {
             let (mut socket, _) = accept(&listener, 100).await;
@@ -445,8 +654,8 @@ mod tests {
     #[test]
     fn an_outage_does_not_remove_a_server() {
         let outage = json!({"id": "9", "unavailable": true});
-        assert!(parse("GUILD_DELETE", outage).unwrap().is_none());
+        assert!(parse("GUILD_DELETE", outage).unwrap().is_empty());
         let removed = parse("GUILD_DELETE", json!({"id": "9"})).unwrap();
-        assert!(matches!(removed, Some(Event::GuildRemoved { .. })));
+        assert!(matches!(removed[..], [Event::GuildRemoved { .. }]));
     }
 }

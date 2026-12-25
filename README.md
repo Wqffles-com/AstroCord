@@ -2,11 +2,13 @@
 
 A Discord client built from scratch in Rust, with [Tauri](https://tauri.app) and its own UI. It does not load the Discord client or web UI.
 
-AstroCord is at an early stage. You can sign in with a bot token and read along in the bot's servers: channels, message history and live messages. The [roadmap](ROADMAP.md) shows what comes next.
+AstroCord is at an early stage. You can sign in with a bot or a user account and read along: servers, channels, message history and live messages. User accounts also get friends, direct messages, unread markers and notification settings. You cannot send messages yet. The [roadmap](ROADMAP.md) shows what comes next.
 
-To see message text, turn on Message Content Intent on the Bot page in the Discord Developer Portal.
+For a bot to see message text, turn on Message Content Intent on the Bot page in the Discord Developer Portal.
 
 > Discord does not allow third-party clients for user accounts. Using one can get your account banned. Bot accounts are fine.
+
+Stealth mode is an option for user accounts. It sends the user agent and client properties of the official web client instead of our own. Discord may still notice that you use another client.
 
 ## Development
 

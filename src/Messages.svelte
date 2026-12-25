@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick } from "svelte";
   import Avatar from "./Avatar.svelte";
-  import { discord, displayName, loadOlder, open, type Message } from "./discord.svelte";
+  import { channelName, discord, displayName, loadOlder, markRead, open, type Message } from "./discord.svelte";
+  import NotificationMenu from "./NotificationMenu.svelte";
 
   const GROUP_MS = 7 * 60 * 1000;
   // Keeps a busy channel from filling up memory. Older messages can be loaded again.
@@ -24,6 +25,23 @@
     }
     tick().then(() => list?.scrollTo(0, list.scrollHeight));
   });
+
+  let readTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Marks the channel as read soon, at most once a second in a busy channel. */
+  function readSoon() {
+    readTimer ??= setTimeout(() => {
+      readTimer = undefined;
+      if (atBottom && document.hasFocus()) markRead();
+    }, 1000);
+  }
+
+  $effect(() => {
+    // Runs again for every new message and when loading ends.
+    discord.messages.length;
+    if (atBottom && !discord.loading) readSoon();
+  });
+  $effect(() => () => clearTimeout(readTimer));
 
   function onscroll() {
     if (list) atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
@@ -51,7 +69,11 @@
   }
 </script>
 
-<header><h1>{discord.channel?.name}</h1></header>
+<svelte:window onfocus={readSoon} />
+<header>
+  <h1>{discord.channel && channelName(discord.channel)}</h1>
+  {#if discord.channel && !discord.user?.bot}<NotificationMenu channel={discord.channel} />{/if}
+</header>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users must be able to scroll) -->
 <section aria-label="Messages" tabindex="0" bind:this={list} {onscroll}>
   {#if discord.error}
@@ -114,6 +136,7 @@
   }
 
   h1 {
+    flex: 1;
     margin: 0;
     overflow: hidden;
     font-size: 18px;

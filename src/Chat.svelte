@@ -1,27 +1,67 @@
 <script lang="ts">
   import Avatar from "./Avatar.svelte";
   import Constellation from "./Constellation.svelte";
-  import { disconnect, discord, displayName, open, type Channel } from "./discord.svelte";
+  import {
+    channelName,
+    channelsOf,
+    disconnect,
+    discord,
+    displayName,
+    isReadable,
+    open,
+    openFriends,
+    unread,
+    unreadIn,
+    type Channel,
+  } from "./discord.svelte";
+  import Friends from "./Friends.svelte";
   import Messages from "./Messages.svelte";
 
   const CATEGORY = 4;
-  // Text and announcement channels.
-  const READABLE = [0, 5];
+  // Stands for the direct messages in the place of a server.
+  const DIRECT = "direct";
 
   let guildId = $state<string>();
   const guilds = $derived(discord.guilds.toSorted((a, b) => a.name.localeCompare(b.name)));
 
+  const direct = $derived(
+    channelsOf(null).toSorted((a, b) => {
+      const [x, y] = [a.last_message_id ?? "", b.last_message_id ?? ""];
+      return y.length - x.length || (x < y ? 1 : -1);
+    }),
+  );
+
   function groups(id: string) {
-    const channels = discord.channels
-      .filter(({ guild_id }) => guild_id === id)
-      .sort((a, b) => a.position - b.position || a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
+    const channels = channelsOf(id).toSorted(
+      (a, b) => a.position - b.position || a.id.length - b.id.length || (a.id < b.id ? -1 : 1),
+    );
     const inside = (parent: Channel | null) =>
-      channels.filter((c) => READABLE.includes(c.type) && c.parent_id === (parent?.id ?? null));
+      channels.filter((c) => isReadable(c) && c.parent_id === (parent?.id ?? null));
     return [null, ...channels.filter(({ type }) => type === CATEGORY)]
       .map((category) => ({ category, channels: inside(category) }))
       .filter(({ channels }) => channels.length);
   }
 </script>
+
+{#snippet badge(state: { unread: boolean; mentions: number })}
+  {#if state.mentions}
+    <span class="mentions">{state.mentions}<span class="hidden"> mentions</span></span>
+  {:else if state.unread}
+    <span class="dot"><span class="hidden">Unread</span></span>
+  {/if}
+{/snippet}
+
+{#snippet channelRow(channel: Channel)}
+  {const state = $derived(unread(channel))}
+  <button
+    class={["row", { unread: state.unread || state.mentions }]}
+    aria-current={discord.channel?.id === channel.id ? "page" : undefined}
+    onclick={() => open(channel)}
+  >
+    <span class="name">{channelName(channel)}</span>
+    {@render badge(state)}
+  </button>
+{/snippet}
 
 <div class="app">
   <aside>
@@ -36,6 +76,28 @@
       <button class="quiet" onclick={disconnect}>Disconnect</button>
     </header>
     <nav aria-label="Servers and channels">
+      {#if discord.user && !discord.user.bot}
+        <button class="row guild" aria-current={discord.showFriends ? "page" : undefined} onclick={openFriends}>
+          <span class="name">Friends</span>
+        </button>
+        <button
+          class="row guild"
+          aria-expanded={guildId === DIRECT}
+          onclick={() => (guildId = guildId === DIRECT ? undefined : DIRECT)}
+        >
+          <span class="name">Direct messages</span>
+          {@render badge(unreadIn(null))}
+        </button>
+        {#if guildId === DIRECT}
+          <div class="channels">
+            {#each direct as channel (channel.id)}
+              {@render channelRow(channel)}
+            {:else}
+              <p>No conversations</p>
+            {/each}
+          </div>
+        {/if}
+      {/if}
       {#each guilds as guild (guild.id)}
         {const expanded = $derived(guild.id === guildId)}
         <button
@@ -45,33 +107,32 @@
         >
           <span class="icon"><Avatar name={guild.name} path={guild.icon && `icons/${guild.id}/${guild.icon}`} /></span>
           <span class="name">{guild.name}</span>
+          {@render badge(unreadIn(guild.id))}
         </button>
         {#if expanded}
           <div class="channels">
             {#each groups(guild.id) as { category, channels } (category?.id)}
               {#if category}<h2>{category.name}</h2>{/if}
-              {#each channels as channel (channel.id)}
-                <button
-                  class="row"
-                  aria-current={discord.channel?.id === channel.id ? "page" : undefined}
-                  onclick={() => open(channel)}
-                >
-                  <span class="name">{channel.name}</span>
-                </button>
-              {/each}
+              {#each channels as channel (channel.id)}{@render channelRow(channel)}{/each}
             {:else}
               <p>No text channels</p>
             {/each}
           </div>
         {/if}
       {:else}
-        {#if discord.online}<p>This bot is not in any server yet. Invite it from the Developer Portal.</p>{/if}
+        {#if discord.online}
+          <p>
+            {discord.user?.bot
+              ? "This bot is not in any server yet. Invite it from the Developer Portal."
+              : "You are not in any server yet"}
+          </p>
+        {/if}
       {/each}
     </nav>
   </aside>
   <main>
     {#if discord.notSaved}
-      <p class="notice">Your system keychain is not available, so you have to paste the token again next time.</p>
+      <p class="notice">Your system keychain is not available, so you have to sign in again next time.</p>
     {/if}
     {#if discord.contentDisabled}
       <p class="notice">
@@ -81,6 +142,8 @@
     {/if}
     {#if discord.channel}
       {#key discord.channel.id}<Messages />{/key}
+    {:else if discord.showFriends}
+      <Friends />
     {:else}
       <p class="empty">Pick a channel to read along</p>
     {/if}
@@ -177,6 +240,8 @@
   }
 
   .row {
+    /* Keeps the hidden badge labels inside the scrolling list. */
+    position: relative;
     display: flex;
     flex: none;
     align-items: center;
@@ -220,8 +285,41 @@
     white-space: nowrap;
   }
 
+  .row .name {
+    flex: 1;
+  }
+
   .channels .name {
     font-weight: 400;
+  }
+
+  .unread {
+    color: var(--text);
+  }
+
+  .unread .name {
+    font-weight: 500;
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    margin: 0 6px;
+    border-radius: 50%;
+    background: var(--text);
+  }
+
+  .mentions {
+    min-width: 20px;
+    padding: 0 6px;
+    border-radius: 10px;
+    background: var(--star);
+    color: var(--well);
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    line-height: 20px;
+    text-align: center;
   }
 
   main {
